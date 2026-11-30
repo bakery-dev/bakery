@@ -38,7 +38,7 @@
         });
 
       overlays.default = final: _prev: {
-        bakery = self.packages.${final.system}.bakery;
+        bakery = self.packages.${final.stdenv.hostPlatform.system}.bakery;
       };
 
       devShells = forAllSystems (system:
