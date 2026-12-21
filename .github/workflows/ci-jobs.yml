@@ -1,0 +1,139 @@
+name: CI jobs
+
+# All of CI, called by ci.yml.
+#
+# `changes` decides which jobs a run needs; `ci-result` is the only check
+# meant to be required and passes only if every needed job ran and succeeded.
+# Every other job must appear in three places: an output of `changes`,
+# ci-result's `needs`, and the job list in ci-result's loop. A job missing
+# from them is not enforced.
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      nix: ${{ steps.decide.outputs.nix }}
+    steps:
+      # On pull_request the action lists the PR's files through the API, so
+      # no checkout. Every other event runs everything instead.
+      - name: Filter the PR's changed paths
+        id: filter
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            force:
+              - '.github/workflows/**'
+            # buildGoModule builds ./. with a fixed vendorHash and runs the Go
+            # tests, so Go sources (a new import can change the vendored module
+            # set), the module files and the flake (which also reads
+            # .golangci-version for the devShell) can all break the build.
+            nix:
+              - 'go.mod'
+              - 'go.sum'
+              - '**/*.go'
+              - '.golangci-version'
+              - 'flake.nix'
+              - 'flake.lock'
+
+      - name: Decide which jobs are needed
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          CHANGES: ${{ steps.filter.outputs.changes }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ]; then
+            echo "Event '$EVENT': everything is needed"
+            CHANGES='["force"]'
+          fi
+          # Fail closed: no decision without the filter's answer.
+          if ! jq -e 'type == "array"' <<<"$CHANGES" >/dev/null 2>&1; then
+            echo "::error::No usable output from the path filter: '$CHANGES'"
+            exit 1
+          fi
+          echo "Matched filters: $CHANGES"
+          needed() {
+            local job=$1 value=false
+            shift
+            for filter in force "$@"; do
+              if jq -e --arg f "$filter" 'index($f) != null' <<<"$CHANGES" >/dev/null; then
+                value=true
+              fi
+            done
+            echo "$job=$value" | tee -a "$GITHUB_OUTPUT"
+          }
+          needed nix nix
+
+  nix:
+    name: Nix build
+    needs: changes
+    if: needs.changes.outputs.nix == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # Don't write the job token into nix.conf, where PR-controlled
+          # builds could read it.
+          github_access_token: ''
+
+      # A stale vendorHash (e.g. after a Dependabot go.mod/go.sum bump) fails
+      # here with a fixed-output hash mismatch; the log shows the `got:` hash.
+      - name: Build the package
+        run: nix build .#bakery --print-build-logs --no-link
+
+      - name: Check the flake
+        run: nix flake check --print-build-logs
+
+  ci-result:
+    name: CI result
+    # Never a condition that can skip it: a skipped required check counts
+    # as success. always() also turns a cancelled run red.
+    if: always()
+    needs: [changes, nix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check that every needed job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          if [ "$(jq -r '.changes.result' <<<"$NEEDS")" != success ]; then
+            echo "::error::Change detection did not succeed; can't tell what had to run"
+            exit 1
+          fi
+          failed=0
+          for job in nix; do
+            wanted=$(jq -r --arg j "$job" '.changes.outputs[$j] // "missing"' <<<"$NEEDS")
+            result=$(jq -r --arg j "$job" '.[$j].result // "missing"' <<<"$NEEDS")
+            case "$wanted/$result" in
+              true/success)  echo "ok    $job" ;;
+              false/skipped) echo "skip  $job (not needed)" ;;
+              true/*)        echo "::error::$job was needed but is '$result'"; failed=1 ;;
+              false/*)       echo "::error::$job wasn't needed but is '$result'"; failed=1 ;;
+              *)             echo "::error::no decision for $job ('$wanted')"; failed=1 ;;
+            esac
+          done
+          exit "$failed"
