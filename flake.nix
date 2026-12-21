@@ -17,7 +17,7 @@
           pname = "bakery";
           version = "0.1.0";
           src = ./.;
-          vendorHash = "sha256-gmcGA0nC2wlbcy8MrzIDLYKksxMxrEukmDo2TyIqqLk=";
+          vendorHash = "sha256-SE76RMks28gf+udqxkTFfaccFc7GU7M5VLPiBtqdmBE=";
           go = pkgs.go_1_27;
           ldflags = [ "-s" "-w" ];
           meta = with pkgs.lib; {
