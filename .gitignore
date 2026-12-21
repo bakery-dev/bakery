@@ -27,3 +27,4 @@ go.work.sum
 # Project specific
 /bakery
 /scratch/
+/.scratch/
